@@ -1,32 +1,25 @@
-"""Offline PD scoring at the six-month landmark. Research use only."""
+"""Apply fixed M5 or refit M5 locally at the six-month landmark.
 
-import argparse
+Use --parameters and --data for fixed scoring, or --development for a local refit.
+The score bands are exploratory. For research use only.
+"""
+
 import csv
 import json
+import math
 import sys
 from pathlib import Path
 
 import numpy as np
 from scipy.special import expit
 
-
-E4_FIELDS = ("homa_ir_0", "lsm_0", "udff_0", "udff_6")
-EXPANDED_FIELDS = ("homa_ir_0", "lsm_0", "bmi_0", "hba1c_0", "udff_0", "udff_6")
-E4_CENTER = 9.239363498685115
-E4_H0 = 2.60391640566121e-6  # Breslow cumulative hazard at 12 months, LP = 0.
-E4_CUTS = (0.673, 0.829)
+import cox_core
+import landmark
 
 
-def e4_from_lp(lp):
-    """Supplementary Methods E4. Center for scoring only."""
-    lp = np.asarray(lp, dtype=float)
-    if not np.isfinite(lp).all():
-        raise ValueError("The linear predictor must be finite.")
-    score = expit(lp - E4_CENTER)
-    # For very large LP the limiting risk is 1.
-    with np.errstate(over="ignore"):
-        risk = -np.expm1(-E4_H0 * np.exp(lp))
-    return score, risk
+EXPANDED_FIELDS = landmark.COLUMNS[2:]
+M5_TERMS = tuple(landmark.TERMS[i] for i in landmark.MODELS["M5"])
+SCORE_DIGITS = 12
 
 
 def check_predictors(rows, fields):
@@ -42,12 +35,58 @@ def check_predictors(rows, fields):
     return x
 
 
-def score_e4(rows):
-    """Four-predictor equation using the coefficients printed to three decimals."""
-    homa, lsm, udff0, udff6 = check_predictors(rows, E4_FIELDS).T
-    delta = udff6 - udff0
-    lp = 0.773 * delta + 0.490 * udff0 + 0.054 * lsm + 0.591 * homa
-    return e4_from_lp(lp)
+def design_m5(rows):
+    """Read the six measurements and derive the sixth model term."""
+    x = check_predictors(rows, EXPANDED_FIELDS)
+    matrix = np.column_stack((x, x[:, -1] - x[:, -2]))
+    return matrix[:, list(landmark.MODELS["M5"])]
+
+
+def read_parameters(path):
+    """Load a private JSON file with named model terms and fixed score cutoffs."""
+    def unique_keys(items):
+        obj = dict(items)
+        if len(obj) != len(items):
+            raise ValueError("Repeated JSON key.")
+        return obj
+
+    try:
+        with path.open(encoding="utf-8-sig") as source:
+            obj = json.load(source, object_pairs_hook=unique_keys)
+        if not isinstance(obj, dict) or set(obj) != {
+            "model", "coefficients", "center", "hazard_at_center_365", "cutoffs"
+        } or obj["model"] != "M5":
+            raise ValueError
+        coef, cuts = obj["coefficients"], obj["cutoffs"]
+        if not isinstance(coef, dict) or set(coef) != set(M5_TERMS):
+            raise ValueError
+        if not isinstance(cuts, dict) or set(cuts) != {"lower", "upper"}:
+            raise ValueError
+        beta = tuple(coef[key] for key in M5_TERMS)
+        center, hazard = obj["center"], obj["hazard_at_center_365"]
+        lower, upper = cuts["lower"], cuts["upper"]
+        if not all(type(v) in (int, float) and math.isfinite(v)
+                   for v in (*beta, center, hazard, lower, upper)):
+            raise ValueError
+        if hazard <= 0 or not 0 < lower < upper < 1:
+            raise ValueError
+        return beta, center, hazard, (lower, upper)
+    except (ValueError, TypeError, OverflowError, RecursionError):
+        raise ValueError("Check the private M5 parameter file.") from None
+
+
+def score_fixed(rows, parameters):
+    """Apply the reference model without estimating anything from the new cohort."""
+    beta, center, hazard, cuts = parameters
+    terms = design_m5(rows) * beta
+    # Sum the products and offset together to limit cancellation near cutoffs.
+    z = np.array([math.fsum((*row, -center)) for row in terms])
+    if not np.isfinite(z).all():
+        raise ValueError("Non-finite linear predictor.")
+    score = np.round(expit(z), SCORE_DIGITS)
+    with np.errstate(over="ignore"):
+        risk = -np.expm1(-hazard * np.exp(z))
+    return score, risk, cuts
 
 
 def development_cuts(score, event):
@@ -65,21 +104,18 @@ def development_cuts(score, event):
 
 def score_expanded(development, rows=None):
     """Fit expanded M5 once on development data and retain its centering for new rows."""
-    import cox_core
-    import landmark
-
     time, event, matrix = development
     columns = landmark.MODELS["M5"]
     train = matrix[:, list(columns)]
     beta = cox_core.fit_cox(train, time, event)[0]
     risk, z = cox_core._forecast(train, time, event, beta, train)
-    score = expit(z)  # _forecast has already subtracted the development means.
+    # Match the analysis precision at the inclusive score boundaries.
+    score = np.round(expit(z), SCORE_DIGITS)
     cuts = development_cuts(score, event)
     if rows is not None:
-        x = check_predictors(rows, EXPANDED_FIELDS)
-        design = np.column_stack((x, x[:, -1] - x[:, -2]))[:, list(columns)]
+        design = design_m5(rows)
         risk, z = cox_core._forecast(train, time, event, beta, design)
-        score = expit(z)
+        score = np.round(expit(z), SCORE_DIGITS)
     if not np.isfinite(score).all() or not np.isfinite(risk).all():
         raise ValueError("Expanded model prediction failed.")
     return score, risk, cuts
@@ -113,44 +149,50 @@ def band(value, cuts):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", required=True, choices=("e4", "expanded"))
-    parser.add_argument("--data", type=Path, help="Predictors only, in the model-specific order.")
-    parser.add_argument("--development", type=Path, help="Private development CSV for expanded M5.")
+    parser = landmark.PrivateParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--parameters", type=Path, help="Private M5 parameter JSON for e4.")
+    parser.add_argument("--development", type=Path,
+                        help="Local CSV for refitting with " + ",".join(landmark.COLUMNS))
+    parser.add_argument("--data", type=Path,
+                        help="Predictor CSV with " + ",".join(EXPANDED_FIELDS))
+    parser.add_argument("--model", choices=("e4", "expanded"),
+                        help="Use e4 for fixed six-variable M5, expanded for local refitting.")
     parser.add_argument("--output", type=Path, help="Optional new local CSV for row-level results.")
     args = parser.parse_args()
-    if args.model == "e4" and (args.development or not args.data):
-        parser.error("E4 uses --data only and has a fixed reference.")
-    if args.model == "expanded" and not args.development:
-        parser.error("Expanded M5 requires --development.")
-    if args.output and args.output.resolve().is_relative_to(Path(__file__).resolve().parent):
-        parser.error("Save private results outside the code folder.")
+    mode = args.model or ("expanded" if args.development else "e4")
+    if mode == "e4" and (args.development or not args.data or not args.parameters):
+        parser.error("Fixed M5 requires --parameters and --data only.")
+    if mode == "expanded" and (not args.development or args.parameters):
+        parser.error("Refitting M5 requires --development.")
     try:
-        if args.model == "e4":
-            score, risk = score_e4(read_predictors(args.data, E4_FIELDS))
-            cuts = E4_CUTS
+        if args.output and args.output.resolve().is_relative_to(Path(__file__).resolve().parent):
+            parser.error("Save private results outside the code folder.")
+        for path in (args.parameters, args.data, args.development):
+            if path and path.resolve().is_relative_to(Path(__file__).resolve().parent):
+                parser.error("Keep private inputs outside the code folder.")
+        rows = read_predictors(args.data, EXPANDED_FIELDS) if args.data else None
+        if mode == "e4":
+            score, risk, cuts = score_fixed(rows, read_parameters(args.parameters))
         else:
-            from landmark import read_cohort
-
             with args.development.open(encoding="utf-8-sig", newline="") as source:
-                development = read_cohort(source)
-            rows = read_predictors(args.data, EXPANDED_FIELDS) if args.data else None
+                development = landmark.read_cohort(source)
             score, risk, cuts = score_expanded(development, rows)
         groups = [band(v, cuts) for v in score]
         if args.output:
             with args.output.open("x", encoding="utf-8", newline="") as out:
                 writer = csv.writer(out)
                 writer.writerow(("model", "pd_score", "absolute_risk_12m", "exploratory_band"))
-                writer.writerows((args.model, s, r, g) for s, r, g in zip(score, risk, groups))
-        counts = {g: groups.count(g) for g in ("lower", "intermediate", "upper")} if cuts else None
-        print(json.dumps({"model": args.model, "n": len(score), "score_cutoffs": cuts,
-                          "counts": counts}, allow_nan=False))
+                writer.writerows((mode, format(s, ".12f"), r, g)
+                                 for s, r, g in zip(score, risk, groups))
+        print("Scoring complete." if args.output else "Scoring complete. No file saved.")
     except FileExistsError:
         sys.exit("The output already exists. Choose a new file.")
     except (OSError, UnicodeError, csv.Error):
         sys.exit("Check the input CSV, encoding and output location.")
-    except (ValueError, RuntimeError, FloatingPointError, np.linalg.LinAlgError) as error:
-        sys.exit(f"Scoring stopped: {error}")
+    except OverflowError:
+        sys.exit("Check predictor units and numerical ranges.")
+    except (ValueError, RuntimeError, FloatingPointError, np.linalg.LinAlgError):
+        sys.exit("Scoring stopped. Check input fields, parameter format and model fit.")
 
 
 if __name__ == "__main__":

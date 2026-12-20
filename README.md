@@ -1,107 +1,143 @@
-# UDFF landmark Cox models, bootstrap validation and PD scoring
+# Six-month UDFF and subsequent panvascular disease
 
-This research repository contains code and an empty input template. It contains no participant data, individual predictions or credentials. The two analyses have different predictor sets.
+This package fits Cox models for first panvascular disease (PD) during the 365 days after a six-month visit. It compares the information from two ultrasound-derived fat fraction (UDFF) measurements with that from either measurement alone, conditional on the same baseline clinical variables.
 
-| Analysis | Implementation | Reference |
-| --- | --- | --- |
-| Four-predictor panvascular disease (PD) score | `pd_score.py --model e4` | Fixed equation in Supplementary Methods E4, originally Model 3 and later designated Model 5 |
-| Expanded six-predictor Model 5 | `pd_score.py --model expanded` | Cox model fitted on a private development cohort with BMI and HbA1c |
-| Expanded model comparisons and validation | `landmark.py` | M1–M5 and six-month UDFF alone |
+The package includes source code, algorithms for the six-variable M5 score, mathematical tests and two header-only CSV templates. No fitted values, study-specific parameters, cutoffs, predictions, or participant records are included. All commands run locally. This model and its exploratory bands are for research use only.
 
-The four-predictor implementation uses the displayed three-decimal coefficients. It can approximate the original scores. The full-precision fit and original linked records were unavailable for verification. The expanded implementation was checked against a simulated test cohort. That check establishes numerical agreement with the test analysis only.
+## Set up
 
-## Run locally
-
-The tested Python version is 3.12.6. Install the pinned dependencies in an isolated environment. Save the private input and any output outside the source directory.
+Use Python 3.12 in an isolated environment. Run these commands from the source directory. Replace the example paths with paths to an existing private directory outside the source tree.
 
 ```sh
 python -m pip install -r requirements.txt
-python -B landmark.py --data "PRIVATE_INPUT.csv" > "LOCAL_SUMMARY.json"
+python -B -m unittest -v
 ```
 
-Replace `PRIVATE_INPUT.csv` with the path to a local file. Alternatively, set the `DATA_PATH` environment variable locally and omit `--data` and its argument. Do not commit the environment variable, input, output or command history. The analysis reads the file locally and writes aggregate JSON to standard output. Review any generated summaries before sharing them, particularly for small cohorts.
+The tests use constructed inputs. Keep private inputs and outputs outside this directory. Do not share row-level results, small cell counts, logs, or local configuration files.
 
-## Expanded model input
+## Calculate the PD score
 
-Use the header in `schema.csv`. Supply one numeric row per eligible participant. Keep the original row order to reproduce the same bootstrap samples. Eligibility, record linkage and duplicate checks must be completed locally before export. No identifier or calendar date is needed.
+### Apply the fixed equation from Supplementary Methods E4 and E5
 
-Include only participants who completed the six-month visit and were free of PD through day 183. Follow-up starts at this landmark. For participants without PD, complete ascertainment through the following 365 days is required. This implementation does not handle earlier censoring or impute missing values.
-
-| Field | Definition |
-| --- | --- |
-| `days` | Whole days from the landmark to first confirmed PD, or 365 for a non-event |
-| `pd` | First PD in the subsequent 365 days, coded 1 for yes and 0 for no |
-| `homa_ir_0` | Baseline HOMA-IR |
-| `lsm_0` | Baseline liver stiffness in kPa |
-| `bmi_0` | Baseline body mass index in kg/m² |
-| `hba1c_0` | Baseline HbA1c in percent |
-| `udff_0` | Baseline ultrasound-derived fat fraction in percent |
-| `udff_6` | Six-month ultrasound-derived fat fraction in percent |
-
-Use percentage values on the 0–100 scale. The script calculates the change in percentage points as `udff_6 - udff_0`. A header-only file documents the schema and cannot run the analysis by itself.
-
-## Offline PD scoring
-
-Use `python -B -m unittest -v test_pd_score` to check the equations without any study data. These scripts are for methodological review and research. There is no hosted calculator in this repository.
-
-### Fixed four-predictor equation
-
-Create a private CSV with exactly this header, in this order. Outcomes and patient identifiers are unnecessary.
+Use the exact six-column header in [predictors.csv](predictors.csv). Supply only numeric measurements in UTF-8 CSV format. Each row represents one six-month visit with its associated baseline measurements. Do not include identifiers, event status, visit dates, or extra columns.
 
 ```csv
-homa_ir_0,lsm_0,udff_0,udff_6
+homa_ir_0,lsm_0,bmi_0,hba1c_0,udff_0,udff_6
 ```
-
-Use baseline HOMA-IR, baseline LSM in kPa, and UDFF at baseline and month 6 in percentage units. Enter 8 for 8%. The change is measured in percentage points.
 
 ```sh
-python -B pd_score.py --model e4 --data "../private/predictors.csv" --output "../private/e4_scores.csv"
+python -B pd_score.py --model e4 --parameters "../private/m5.json" --data "../private/predictors.csv" --output "../private/scores.csv"
 ```
 
-The calculation follows Supplementary Methods E4.
+The `e4` option now requires a **private parameter file** and six measurement columns. Earlier four-column inputs are rejected. Supply `--parameters` and `--data` without `--development`. Never add the parameter file to the source directory.
+
+The local UTF-8 JSON must contain the following five keys. Use the original precision and a single, consistent fitted model.
+
+| Key | Required value |
+| --- | --- |
+| `model` | The string `M5` |
+| `coefficients` | An object with numeric values named `homa_ir_0`, `lsm_0`, `bmi_0`, `hba1c_0`, `udff_0` and `delta_udff` |
+| `center` | Development mean of the linear predictor |
+| `hazard_at_center_365` | Positive Breslow cumulative hazard at the development mean for the specified horizon |
+| `cutoffs` | An object containing numeric `lower` and `upper` thresholds in increasing order between zero and one |
+
+Use HOMA-IR, liver stiffness in kPa, BMI in kg/m², HbA1c in percent and both UDFF readings in percent. The first five measurements are taken at baseline. The last is the six-month UDFF reading. The sixth term in the model is the change in UDFF in percentage points.
 
 ```text
 delta_udff = udff_6 - udff_0
-LP = 0.773 * delta_udff + 0.490 * udff_0 + 0.054 * lsm_0 + 0.591 * homa_ir_0
-Z = LP - 9.239363498685115
-pd_score = 1 / (1 + exp(-Z))
-absolute_risk_12m = 1 - exp(-2.60391640566121e-6 * exp(LP))
+x = (homa_ir_0, lsm_0, bmi_0, hba1c_0, udff_0, delta_udff)
+z = dot(x, coefficients) - center
+pd_score = 1 / (1 + exp(-z))
+absolute_risk_12m = 1 - exp(-hazard_at_center_365 * exp(z))
 ```
 
-The unitless score equals 0.5 at the development cohort's mean linear predictor. Keep that center fixed in every new dataset. The separate absolute probability for the 12 months following the landmark uses the **uncentered** LP. The exploratory E5 bands use scores at or below 0.673, between the cutoffs, and at or above 0.829. Rounding of the equation can affect assignments near either boundary. These cutoffs have no established clinical use.
+The score ranks relative risk. Absolute risk uses the unrounded centered predictor and the Breslow cumulative hazard at the development mean. For exploratory bands the code rounds the score to 12 decimal places, then compares it with the full parameter-file cutoffs. Scores at or below the lower cutoff enter the lower band. Scores at or above the upper cutoff enter the upper band. Other scores enter the intermediate band. Rounding coefficients or applying abbreviated figure labels can change classification near either cutoff.
 
-### Expanded Model 5
+### Refit M5 on a local development cohort
 
-Supply the eight-column development CSV defined above. Omitting `--data` scores the development rows. To score a separate set of observations, supply a second CSV with the header `homa_ir_0,lsm_0,bmi_0,hba1c_0,udff_0,udff_6`.
+Supply the eight-column file described below. Omit `--data` to score the development rows, or supply a separate six-column file for scoring.
 
 ```sh
-python -B pd_score.py --model expanded --development "../private/development.csv"
-python -B pd_score.py --model expanded --development "../private/development.csv" --data "../private/new.csv" --output "../private/expanded_scores.csv"
+python -B pd_score.py --model expanded --development "../private/development.csv" --output "../private/development_scores.csv"
+python -B pd_score.py --model expanded --development "../private/development.csv" --data "../private/predictors.csv" --output "../private/refitted_scores.csv"
 ```
 
-This mode estimates the six coefficients and Breslow baseline hazard from the development cohort. The scoring step uses `expit((X - mean_development) @ beta)`. The same development means, coefficients, baseline hazard and exploratory cutoffs apply to new rows. No E4 constants enter this calculation.
-
-The score cutoffs target 90% sensitivity and 90% specificity separately. For 30 events and 420 controls, the lower cutoff is the third-lowest event score and the upper cutoff is the 42nd-highest control score. The script leaves the bands empty if the groups are too small or the order statistics overlap or include excess ties. These are apparent development-sample cutoffs.
+The `expanded` option estimates new coefficients, centering, Breslow cumulative hazard and cutoffs from the supplied development file only. The same mode is selected whenever `--development` is supplied without a model name. The cutoffs target 90% sensitivity and 90% specificity separately. Ties, small groups or overlapping cutoffs can leave the bands undefined. Use the fixed `e4` mode to evaluate the reference equation in a new cohort.
 
 ### Output and privacy
 
-Both modes print only the model, row count, cutoffs and band counts. With `--output`, the script creates a new private CSV outside the code folder with `model,pd_score,absolute_risk_12m,exploratory_band` in input order. Keep individual scores, input files and small-group counts private. Never commit them.
+Both scoring modes print only a status message. The optional `--output` flag creates a new CSV outside the code directory in input order with the fields `model,pd_score,absolute_risk_12m,exploratory_band`. Existing files are never overwritten by this flag. Individual scores and even aggregate counts can be sensitive. Keep output private.
 
-## Expanded models and interpretation
+## Run the model comparisons and bootstrap analysis
 
-| Model | Covariates |
+```sh
+python -B landmark.py --data "../private/development.csv" --output "../private/summary.json"
+```
+
+You can also set the local `DATA_PATH` environment variable and omit `--data`. The program requires an explicit new JSON output path outside the source directory. It prints only a status message. The JSON contains private estimates. Check the exit status before using the file.
+
+## Prepare the cohort
+
+Include one row per participant who remained free of PD through the six-month visit. Follow-up begins at that landmark. Check eligibility, record linkage, duplicate rows, units and event dates before export. The analysis requires complete follow-up through day 365 after the landmark for every participant without an event. The implementation assumes complete follow-up, no competing events and fully observed measurements.
+
+Use the exact header and column order in [schema.csv](schema.csv). Save the CSV in UTF-8, with numeric values and no identifiers or calendar dates.
+
+| Column | Required value |
+| --- | --- |
+| `days` | Whole days from the landmark to first PD, 1–365 inclusive. Enter 365 for a participant without PD. |
+| `pd` | 1 for first PD within the 365-day horizon, 0 otherwise. Both outcomes must occur in the development data. |
+| `homa_ir_0` | Baseline HOMA-IR, positive |
+| `lsm_0` | Baseline liver stiffness, kPa, positive |
+| `bmi_0` | Baseline body mass index, kg/m², positive |
+| `hba1c_0` | Baseline HbA1c, percent, greater than 0 and at most 100 |
+| `udff_0` | Baseline UDFF, percent, 0–100 |
+| `udff_6` | Six-month UDFF, percent, 0–100 |
+
+The code computes ΔUDFF as `udff_6 - udff_0` in percentage points. A positive value indicates an increase. Preserve the row order, software versions and random seed to reproduce the same resamples.
+
+## Models and two comparisons
+
+The models use linear terms and the Breslow method for tied event times.
+
+| Model | Predictors |
 | --- | --- |
 | M1 | Baseline HOMA-IR, liver stiffness, BMI and HbA1c |
 | M2 | M1 plus baseline UDFF |
 | M3 | M1 plus six-month UDFF |
-| M4 | M1 plus change in UDFF |
-| M5 | M1 plus baseline UDFF and change in UDFF |
-| UDFF6_only | Six-month UDFF alone |
+| M4 | M1 plus ΔUDFF |
+| M5 | M1 plus baseline UDFF and ΔUDFF |
+| `UDFF6_only` | Six-month UDFF alone |
 
-The models use linear covariates and Breslow handling of tied event times. M5 spans the same linear predictor space as M1 plus baseline and six-month UDFF. Comparisons with M3 evaluate the contribution of the paired measurements beyond the six-month value.
+Only two model pairs undergo formal comparison. The remaining models provide descriptive performance estimates.
 
-The program uses 1,000 shared participant-level bootstrap resamples with seed 274156. It refits each model and subtracts the mean difference between bootstrap-sample and original-sample performance from the apparent estimates. Metrics include the 365-day AUC, Harrell's C, Brier score, calibration intercept and calibration slope. Net benefit is evaluated at thresholds from 2% to 20%.
+- **M5 minus M2** asks how much the repeat measurement adds when baseline UDFF is already known.
+- **M5 minus M3** asks how much the earlier measurement adds when the six-month UDFF is already known.
 
-`refitted_training_percentiles` summarizes the resampled training estimates. `fixed_prediction_ci95` and the paired difference intervals condition on the fitted predictions. Neither provides a confidence interval for optimism-corrected performance. The paired tail probability also conditions on fixed predictions. Likelihood-ratio tests apply only to nested contrasts. Holm adjustment is applied separately to the seven nested comparisons among M1–M5 and the two comparisons with UDFF6_only.
+Baseline UDFF plus ΔUDFF spans the same linear predictor space as baseline plus six-month UDFF. Both comparisons therefore involve nested models with one additional degree of freedom. The second comparison cannot establish that a change term has a unique biological effect independent of both measured values.
 
-The package excludes preprocessing of linked clinical workbooks and the original web application. Exact study results require authorized access to the corresponding input data and analysis version.
+## Read the results
+
+The JSON includes software versions, sample and event counts, model coefficients, hazard ratios, Wald intervals, log partial likelihood and AIC. Each model has apparent and optimism-corrected performance estimates.
+
+- The 365-day ROC AUC compares participants with and without PD by the horizon. Harrell's C also uses the order of event times. Tied scores receive half credit.
+- The Brier score is the mean squared error of the 365-day risk. Lower values indicate smaller prediction errors.
+- Logistic recalibration estimates the calibration intercept with the logit of predicted risk as an offset. A separate fit estimates the slope with a free intercept. The respective targets are 0 and 1.
+- Decision curves report net benefit at risk thresholds from 2% through 20% in one-percentage-point steps. The treat-all reference uses the observed event proportion. The treat-none reference is zero.
+
+For both comparisons, subtract the comparator estimate from M5. A positive ΔAUC or a negative ΔBrier favors M5 on that metric. A likelihood-ratio test assesses the change in Cox model fit. It cannot by itself establish an improvement in AUC.
+
+### Internal validation and uncertainty
+
+**Refitting.** All six models share 1,000 participant-level bootstrap samples drawn with replacement using NumPy’s `default_rng(274156)`. Each model is refitted in each sample and evaluated both on that sample and on the original cohort. The corrected estimate subtracts the mean training-minus-original difference from the apparent estimate. The same correction applies to net benefit. Corrected differences use the two corrected point estimates.
+
+**Stability.** Out-of-bag AUC uses participants omitted from each bootstrap sample, provided both outcome classes are present. The fraction of evaluable samples in which M5 has the higher out-of-bag AUC describes the stability of the direction of the difference.
+
+**Fixed predictions.** Single-model AUC and Brier intervals use the 2.5th and 97.5th percentiles of 1,000 resamples of the original fitted predictions and outcomes. For the two paired differences, 100,000 resamples apply the same participant indices to both models. The two-sided ΔAUC tail probability doubles the smaller of the two tail proportions at zero, with a finite-sample correction. Holm adjustment applies separately to the two ΔAUC tail probabilities and to the two likelihood-ratio tests.
+
+**Coefficient tests.** Holm adjustment covers seven univariable Wald tests and 25 coefficient tests across M1–M5 as separate families. A sensitivity analysis applies Holm adjustment to all 32 tests together.
+
+These paired intervals and tail probabilities condition on the fitted predictions. They omit the uncertainty from estimating the models on the same data. Neither those intervals nor `refitted_training_percentiles` quantify uncertainty in optimism-corrected performance. With few events, estimates can be unstable and some resamples may lack an outcome class or fail to converge.
+
+## Scope
+
+This analysis estimates risk from the six-month visit onward. It cannot estimate risk before the repeat measurement, determine when to change treatment or establish a causal effect of a rise in UDFF. Internal validation measures optimism in the supplied cohort. Assess calibration and performance in independent data before considering any use beyond research.

@@ -1,0 +1,12 @@
+# Keep local cohorts, model outputs, credentials and environments out of version control.
+# Add new public source files here only after reviewing them.
+/*
+!/.gitignore
+!/README.md
+!/cox_core.py
+!/landmark.py
+!/pd_score.py
+!/requirements.txt
+!/schema.csv
+!/predictors.csv
+!/test_pd_score.py
